@@ -1,8 +1,9 @@
+import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Optional
 
-from extractor.validators import RawBlock, RawLog, RawReceipt, RawTransaction, RawTrace
+from extractor.validators import RawBlock, RawLog, RawReceipt, RawTransaction
 
 logger = logging.getLogger("extractor.normalizer")
 
@@ -71,7 +72,7 @@ def normalize_block(raw: RawBlock, chain_id: int) -> dict:
     ts = timestamp_to_datetime(raw.timestamp)
     gas_limit = hex_to_int(raw.gasLimit) or 0
     gas_used = hex_to_int(raw.gasUsed) or 0
-    
+
     gas_used_pct = float(gas_used) / float(gas_limit) if gas_limit > 0 else 0.0
 
     return {
@@ -110,7 +111,7 @@ def normalize_transaction(raw: RawTransaction, block: dict) -> dict:
     """
     input_data = hex_to_bytes(raw.input)
     selector = extract_function_selector(input_data)
-    
+
     blob_hashes = None
     if raw.blobVersionedHashes:
         blob_hashes = [hex_to_bytes(h) for h in raw.blobVersionedHashes if h]
@@ -139,7 +140,7 @@ def normalize_transaction(raw: RawTransaction, block: dict) -> dict:
         "status": None,  # From receipt
         "contract_address": None,  # From receipt
         "cumulative_gas_used": None,  # From receipt
-        "access_list_json": str(raw.accessList) if raw.accessList else None,
+        "access_list_json": json.dumps(raw.accessList) if raw.accessList else None,
         "nonce": hex_to_int(raw.nonce) or 0,
         "v": hex_to_int(raw.v),
         "r": wei_to_str(raw.r),
@@ -179,7 +180,7 @@ def normalize_log(raw: RawLog, block: dict, tx: dict) -> dict:
         A dict matching LOGS_SCHEMA.
     """
     topics = raw.topics or []
-    
+
     return {
         "chain_id": block["chain_id"],
         "block_number": block["block_number"],

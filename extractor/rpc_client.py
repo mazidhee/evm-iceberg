@@ -1,44 +1,59 @@
 import asyncio
 import enum
+import json as _json
 import logging
 import random
+import threading
 import time
+import urllib.request
 from typing import Any, Optional
 
 import httpx
 
 from extractor.config import (
+    ALERT_WEBHOOK_URL,
     CHAIN_ID,
-    RPC_URL,
-    RPC_TIMEOUT,
-    RPC_MAX_RETRIES,
-    RPC_RETRY_BASE_DELAY,
-    RPC_RETRY_MAX_DELAY,
-    RPC_CONCURRENCY_BLOCK,
-    RPC_CONCURRENCY_TRACE,
-    RPC_RATE_LIMIT_BLOCK_RPS,
-    RPC_RATE_LIMIT_TRACE_RPS,
+    HTTP_POOL_HEADROOM,
     RPC_CIRCUIT_BREAKER_THRESHOLD,
     RPC_CIRCUIT_BREAKER_TIMEOUT,
+    RPC_CONCURRENCY_BLOCK,
+    RPC_CONCURRENCY_TRACE,
+    RPC_MAX_RETRIES,
     RPC_METHOD_NOT_FOUND_CODE,
-    HTTP_POOL_HEADROOM,
+    RPC_RATE_LIMIT_BLOCK_RPS,
+    RPC_RATE_LIMIT_TRACE_RPS,
+    RPC_RETRY_BASE_DELAY,
+    RPC_RETRY_MAX_DELAY,
+    RPC_TIMEOUT,
+    RPC_URL,
 )
 from extractor.exceptions import (
+    CircuitBreakerOpenError,
     RPCError,
     RPCMethodNotFoundError,
     RPCRateLimitError,
-    CircuitBreakerOpenError,
 )
 from extractor.rate_limiter import TokenBucketRateLimiter
 from shared.metrics import (
-    extractor_rpc_requests_total,
+    extractor_circuit_breaker_state,
     extractor_rpc_errors_total,
     extractor_rpc_latency_seconds,
+    extractor_rpc_requests_total,
     extractor_rpc_retries_total,
-    extractor_circuit_breaker_state,
 )
 
 logger = logging.getLogger("extractor.rpc")
+
+
+def _fire_webhook(url: str, payload: dict) -> None:
+    try:
+        data = _json.dumps(payload).encode()
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        urllib.request.urlopen(req, timeout=5)
+    except Exception as exc:
+        logger.warning("Webhook alert delivery failed: %s", exc)
 
 
 class CircuitState(enum.Enum):
@@ -100,8 +115,23 @@ class CircuitBreaker:
             logger.error(
                 "Circuit breaker → OPEN after %d consecutive failures. "
                 "Pausing for %.0fs",
-                self._consecutive_failures, self._timeout,
+                self._consecutive_failures,
+                self._timeout,
             )
+            if ALERT_WEBHOOK_URL:
+                threading.Thread(
+                    target=_fire_webhook,
+                    args=(
+                        ALERT_WEBHOOK_URL,
+                        {
+                            "event": "circuit_breaker_open",
+                            "chain_id": CHAIN_ID,
+                            "consecutive_failures": self._consecutive_failures,
+                            "timeout_seconds": self._timeout,
+                        },
+                    ),
+                    daemon=True,
+                ).start()
             extractor_circuit_breaker_state.labels(chain_id=str(CHAIN_ID)).set(1)
 
 
@@ -144,7 +174,10 @@ class AsyncRPCClient:
         head = await self.eth_block_number()
         logger.info(
             "RPC connected | url=%s | head=%d | block_concurrency=%d | trace_concurrency=%d",
-            self._rpc_url, head, RPC_CONCURRENCY_BLOCK, RPC_CONCURRENCY_TRACE,
+            self._rpc_url,
+            head,
+            RPC_CONCURRENCY_BLOCK,
+            RPC_CONCURRENCY_TRACE,
         )
 
     async def close(self) -> None:
@@ -202,6 +235,9 @@ class AsyncRPCClient:
             CircuitBreakerOpenError: If the circuit breaker is currently open.
             httpx.TimeoutException: If all retries are exhausted on timeout.
         """
+        if self._client is None:
+            raise RuntimeError("RPC client is not connected; call connect() first")
+
         self._breaker.check()
 
         payload = {
@@ -218,22 +254,28 @@ class AsyncRPCClient:
         for attempt in range(1, RPC_MAX_RETRIES + 1):
             try:
                 await rate_limiter.acquire()
-                extractor_rpc_requests_total.labels(chain_id=str(CHAIN_ID), method=method).inc()
+                extractor_rpc_requests_total.labels(
+                    chain_id=str(CHAIN_ID), method=method
+                ).inc()
 
                 start_time = time.monotonic()
                 async with semaphore:
                     resp = await self._client.post(self._rpc_url, json=payload)
                     resp.raise_for_status()
                     body = resp.json()
-                
-                extractor_rpc_latency_seconds.labels(chain_id=str(CHAIN_ID), method=method).observe(time.monotonic() - start_time)
+
+                extractor_rpc_latency_seconds.labels(
+                    chain_id=str(CHAIN_ID), method=method
+                ).observe(time.monotonic() - start_time)
 
                 if "error" in body and body["error"] is not None:
                     err = body["error"]
                     code = err.get("code", -1)
                     msg = err.get("message", str(err))
 
-                    extractor_rpc_errors_total.labels(chain_id=str(CHAIN_ID), method=method, error=str(code)).inc()
+                    extractor_rpc_errors_total.labels(
+                        chain_id=str(CHAIN_ID), method=method, error=str(code)
+                    ).inc()
 
                     if code == RPC_METHOD_NOT_FOUND_CODE:
                         self._breaker.record_success()
@@ -249,6 +291,27 @@ class AsyncRPCClient:
 
             except RPCMethodNotFoundError:
                 raise
+
+            except RPCRateLimitError as exc:
+                # The node is healthy — don't penalise the circuit breaker.
+                last_exc = exc
+                jitter = random.uniform(0, 0.5)
+                delay = min(
+                    RPC_RETRY_BASE_DELAY * (2 ** (attempt - 1)) + jitter,
+                    RPC_RETRY_MAX_DELAY,
+                )
+                logger.warning(
+                    "%s attempt %d/%d rate-limited: %s — retrying in %.2fs",
+                    method,
+                    attempt,
+                    RPC_MAX_RETRIES,
+                    exc,
+                    delay,
+                )
+                extractor_rpc_retries_total.labels(
+                    chain_id=str(CHAIN_ID), method=method
+                ).inc()
+                await asyncio.sleep(delay)
 
             except (
                 httpx.TimeoutException,
@@ -271,11 +334,18 @@ class AsyncRPCClient:
                 )
                 logger.warning(
                     "%s attempt %d/%d failed: %s — retrying in %.2fs",
-                    method, attempt, RPC_MAX_RETRIES, exc, delay,
+                    method,
+                    attempt,
+                    RPC_MAX_RETRIES,
+                    exc,
+                    delay,
                 )
-                extractor_rpc_retries_total.labels(chain_id=str(CHAIN_ID), method=method).inc()
+                extractor_rpc_retries_total.labels(
+                    chain_id=str(CHAIN_ID), method=method
+                ).inc()
                 await asyncio.sleep(delay)
 
+        assert last_exc is not None  # guaranteed: loop ran at least once
         raise last_exc
 
     async def eth_block_number(self) -> int:
@@ -347,7 +417,7 @@ class AsyncRPCClient:
 
         Returns:
             A list of trace dicts in OpenEthereum action format.
-            
+
         Raises:
             RPCMethodNotFoundError: If the method is not supported.
         """
@@ -365,7 +435,7 @@ class AsyncRPCClient:
 
         Returns:
             A list of trace result dicts in Geth callTracer format.
-        
+
         Raises:
             RPCMethodNotFoundError: If the method is not supported.
         """

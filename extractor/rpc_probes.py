@@ -45,7 +45,14 @@ async def probe_receipt_method(client: AsyncRPCClient) -> str:
     head = await client.eth_block_number()
     test_block = max(head - 5, 0)
 
-    result = await client.eth_get_block_receipts(test_block)
+    try:
+        result = await client.eth_get_block_receipts(test_block)
+    except RPCMethodNotFoundError:
+        logger.info(
+            "Receipt probe: per_tx_receipts (eth_getBlockReceipts not supported, "
+            "falling back to eth_getTransactionReceipt)"
+        )
+        return "per_tx_receipts"
 
     if result is not None:
         logger.info(
@@ -80,21 +87,27 @@ async def probe_trace_method(client: AsyncRPCClient) -> str | None:
     head = await client.eth_block_number()
     test_block = max(head - 5, 0)
 
-    result = await client.trace_block(test_block)
-    if result is not None:
-        logger.info(
-            "Trace probe: trace_block (OpenEthereum format, tested on block %d)",
-            test_block,
-        )
-        return "trace_block"
+    try:
+        result = await client.trace_block(test_block)
+        if result is not None:
+            logger.info(
+                "Trace probe: trace_block (OpenEthereum format, tested on block %d)",
+                test_block,
+            )
+            return "trace_block"
+    except RPCMethodNotFoundError:
+        pass
 
-    result = await client.debug_trace_block(test_block)
-    if result is not None:
-        logger.info(
-            "Trace probe: debug_traceBlock (Geth format, tested on block %d)",
-            test_block,
-        )
-        return "debug_traceBlock"
+    try:
+        result = await client.debug_trace_block(test_block)
+        if result is not None:
+            logger.info(
+                "Trace probe: debug_traceBlock (Geth format, tested on block %d)",
+                test_block,
+            )
+            return "debug_traceBlock"
+    except RPCMethodNotFoundError:
+        pass
 
     logger.warning(
         "Trace probe: NONE — neither trace_block nor debug_traceBlockByNumber "
@@ -137,6 +150,9 @@ async def run_all_probes(client: AsyncRPCClient) -> dict:
 
     logger.info(
         "All probes complete | chain=%d | receipts=%s | traces=%s | head=%d",
-        chain_id, receipt_method, trace_method or "DISABLED", head_block,
+        chain_id,
+        receipt_method,
+        trace_method or "DISABLED",
+        head_block,
     )
     return capabilities

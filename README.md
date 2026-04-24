@@ -20,7 +20,7 @@ Extract → Buffer → Transform → Query
 
 Blockchains are terrible databases. If you want to analyze a year of Ethereum transactions you have two options: pay Dune $350/month or spend a week writing a janky script that polls an RPC one block at a time and dumps everything into a CSV.
 
-EVM-Iceberg is the third option. You point it at an archive node, tell it what block range you want, and walk away. It handles the rest:
+EVM-Iceberg is the third option. You just point it at an archive node, tell it what block range you want, and walk away. It literally handles the rest:
 
 - Pulls blocks in parallel batches (not one at a time)
 - Buffers everything through Kafka so nothing gets lost if your storage hiccups
@@ -32,9 +32,9 @@ The output is the same table format that Netflix, Apple, and Snowflake use inter
 
 ---
 
-## Core
+## Some thoughts
 
-I built this because I needed clean blockchain data for my comp econ projects and every existing option was either too expensive, too slow, or gave me CSVs that fell apart at scale.
+I built this because I needed clean blockchain data for my projects and every existing option was either too expensive, too slow, or gave me CSVs that fell apart at scale.
 
 The specific problems:
 

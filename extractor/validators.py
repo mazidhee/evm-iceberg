@@ -137,6 +137,7 @@ class RawTrace(BaseModel):
     Geth (debug_traceBlock) fields: type, from, to, value, gas, gasUsed,
     input, output, calls, error, revertReason.
     """
+
     type: Optional[str] = None
     action: Optional[dict] = None
     result: Optional[dict] = None
@@ -194,7 +195,7 @@ def validate_transaction(raw: dict) -> RawTransaction:
         pydantic.ValidationError: If required fields are malformed.
     """
     if "from" in raw:
-        raw = {**raw, "from_": raw.pop("from")}
+        raw = {**raw, "from_": raw["from"]}
     return RawTransaction.model_validate(raw)
 
 
@@ -211,7 +212,7 @@ def validate_receipt(raw: dict) -> RawReceipt:
         pydantic.ValidationError: If required fields are malformed.
     """
     if "from" in raw:
-        raw = {**raw, "from_": raw.pop("from")}
+        raw = {**raw, "from_": raw["from"]}
     return RawReceipt.model_validate(raw)
 
 
@@ -243,7 +244,7 @@ def validate_trace(raw: dict) -> RawTrace:
         pydantic.ValidationError: If required fields are malformed.
     """
     if "from" in raw:
-        raw = {**raw, "from_": raw.pop("from")}
+        raw = {**raw, "from_": raw["from"]}
     return RawTrace.model_validate(raw)
 
 
@@ -290,6 +291,9 @@ def validate_block_bundle(
 
     logger.debug(
         "Block %d validated: %d txs, %d receipts, %d logs",
-        block_number, len(transactions), len(receipts), len(logs),
+        block_number,
+        len(transactions),
+        len(receipts),
+        len(logs),
     )
     return block, transactions, receipts, logs

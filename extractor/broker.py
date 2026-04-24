@@ -1,26 +1,27 @@
+import base64
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
-import redis.asyncio as aioredis
 import orjson
+import redis.asyncio as aioredis
 from confluent_kafka import Producer
 
 from extractor.config import (
     CHAIN_ID,
+    IDEMPOTENCY_TTL,
+    KAFKA_ACKS,
+    KAFKA_BATCH_SIZE,
+    KAFKA_BOOTSTRAP_SERVERS,
+    KAFKA_CLIENT_ID,
+    KAFKA_COMPRESSION,
+    KAFKA_ENABLE_IDEMPOTENCE,
+    KAFKA_FLUSH_TIMEOUT,
+    KAFKA_LINGER_MS,
+    KAFKA_TOPIC_DLQ,
+    KAFKA_TOPIC_RAW,
     REDIS_HOST,
     REDIS_PORT,
-    IDEMPOTENCY_TTL,
-    KAFKA_BOOTSTRAP_SERVERS,
-    KAFKA_TOPIC_RAW,
-    KAFKA_TOPIC_DLQ,
-    KAFKA_CLIENT_ID,
-    KAFKA_ACKS,
-    KAFKA_ENABLE_IDEMPOTENCE,
-    KAFKA_LINGER_MS,
-    KAFKA_BATCH_SIZE,
-    KAFKA_COMPRESSION,
-    KAFKA_FLUSH_TIMEOUT,
 )
 from shared.metrics import (
     extractor_blocks_published_total,
@@ -29,6 +30,12 @@ from shared.metrics import (
 )
 
 logger = logging.getLogger("extractor.broker")
+
+
+def _json_default(obj: Any) -> str:
+    if isinstance(obj, bytes):
+        return base64.b64encode(obj).decode()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 class Broker:
@@ -46,16 +53,21 @@ class Broker:
         await self._redis.ping()
         logger.info("Redis connected @ %s:%s", REDIS_HOST, REDIS_PORT)
 
-        self._producer = Producer({
-            "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
-            "client.id": KAFKA_CLIENT_ID,
-            "acks": KAFKA_ACKS,
-            "enable.idempotence": str(KAFKA_ENABLE_IDEMPOTENCE).lower(),
-            "linger.ms": KAFKA_LINGER_MS,
-            "batch.num.messages": KAFKA_BATCH_SIZE,
-            "compression.type": KAFKA_COMPRESSION,
-        })
-        logger.info("Kafka producer ready (raw=%s, dlq=%s)", KAFKA_TOPIC_RAW, KAFKA_TOPIC_DLQ)
+        self._producer = Producer(
+            {
+                "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
+                "client.id": KAFKA_CLIENT_ID,
+                "acks": KAFKA_ACKS,
+                "enable.idempotence": str(KAFKA_ENABLE_IDEMPOTENCE).lower(),
+                "linger.ms": KAFKA_LINGER_MS,
+                "batch.num.messages": KAFKA_BATCH_SIZE,
+                "compression.type": KAFKA_COMPRESSION,
+                "message.max.bytes": 10485760,
+            }
+        )
+        logger.info(
+            "Kafka producer ready (raw=%s, dlq=%s)", KAFKA_TOPIC_RAW, KAFKA_TOPIC_DLQ
+        )
 
     async def disconnect(self) -> None:
         """Flush pending Kafka messages and close all connections."""
@@ -98,15 +110,19 @@ class Broker:
         block_number = block_data["block"]["block_number"]
         self._producer.produce(
             topic=KAFKA_TOPIC_RAW,
-            value=orjson.dumps(block_data, option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS),
+            value=orjson.dumps(
+                block_data, default=_json_default, option=orjson.OPT_NON_STR_KEYS
+            ),
             key=str(block_number).encode(),
         )
         self._producer.poll(0)
         extractor_blocks_published_total.labels(chain_id=str(CHAIN_ID)).inc()
 
-    async def publish_dlq(self, block_number: int, error_type: str, error_message: str, raw_payload: dict) -> None:
+    async def publish_dlq(
+        self, block_number: int, error_type: str, error_message: str, raw_payload: dict
+    ) -> None:
         """Publish a validation failure to the DLQ topic.
-        
+
         Args:
             block_number: The block height.
             error_type: The string type of the error (e.g. ValidationError).
@@ -122,7 +138,9 @@ class Broker:
         }
         self._producer.produce(
             topic=KAFKA_TOPIC_DLQ,
-            value=orjson.dumps(dlq_msg, option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_NON_STR_KEYS),
+            value=orjson.dumps(
+                dlq_msg, default=_json_default, option=orjson.OPT_NON_STR_KEYS
+            ),
             key=str(block_number).encode(),
         )
         self._producer.poll(0)

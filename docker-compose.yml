@@ -64,7 +64,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - "mc alias set local http://localhost:9000 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD > /dev/null 2>&1 && mc ready local"
+        - "mc alias set local http://localhost:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD > /dev/null 2>&1 && mc ready local"
       interval: 10s
       timeout: 10s
       retries: 5
@@ -86,7 +86,6 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
       MINIO_BUCKET: ${MINIO_BUCKET:-evm-iceberg}
-
 
   extractor:
     build:
@@ -132,9 +131,16 @@ services:
       PARQUET_BATCH_SIZE: ${PARQUET_BATCH_SIZE:-10000}
       PARQUET_FLUSH_INTERVAL_SECONDS: ${PARQUET_FLUSH_INTERVAL_SECONDS:-60}
       PARQUET_COMPRESSION: ${PARQUET_COMPRESSION:-snappy}
+      ICEBERG_CATALOG_TYPE: ${ICEBERG_CATALOG_TYPE:-sqlite}
+      ICEBERG_CATALOG_URI: ${ICEBERG_CATALOG_URI:-sqlite:////catalog/pyiceberg_catalog.db}
+      ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:-s3://evm-iceberg/iceberg}
+      ICEBERG_REST_URI: ${ICEBERG_REST_URI:-}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "9101:9101"
+    volumes:
+      - iceberg_catalog_data:/catalog
     depends_on:
       kafka:
         condition: service_healthy
@@ -145,3 +151,4 @@ volumes:
   redis_data:
   kafka_data:
   minio_data:
+  iceberg_catalog_data:

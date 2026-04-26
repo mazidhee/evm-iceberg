@@ -1,6 +1,9 @@
 import asyncio
+import json as _json
 import logging
+import threading
 import time
+import urllib.request
 from datetime import datetime
 
 import pyarrow as pa
@@ -9,10 +12,16 @@ import pyarrow.parquet as pq
 
 from shared.metrics import (
     writer_bytes_written_total,
+    writer_iceberg_commit_failures_total,
+    writer_iceberg_commit_latency_seconds,
+    writer_iceberg_commits_total,
     writer_parquet_files_written_total,
     writer_write_latency_seconds,
 )
 from writer.config import (
+    ALERT_WEBHOOK_URL,
+    CHAIN_ID,
+    ICEBERG_CATALOG_TYPE,
     MINIO_ACCESS_KEY,
     MINIO_BUCKET,
     MINIO_ENDPOINT,
@@ -21,14 +30,59 @@ from writer.config import (
     PARQUET_COMPRESSION,
     PARQUET_ROW_GROUP_SIZE,
 )
+from writer.iceberg_catalog import ensure_tables, get_catalog, iceberg_identifier
 
 logger = logging.getLogger("writer.parquet")
+
+
+def _fire_webhook_if_configured(payload: dict) -> None:
+    if not ALERT_WEBHOOK_URL:
+        return
+    threading.Thread(
+        target=_fire_webhook,
+        args=(ALERT_WEBHOOK_URL, payload),
+        daemon=True,
+    ).start()
+
+
+def _fire_webhook(url: str, payload: dict) -> None:
+    try:
+        data = _json.dumps(payload).encode()
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        urllib.request.urlopen(req, timeout=5)
+    except Exception as exc:
+        logger.warning("Webhook alert delivery failed: %s", exc)
+
+
+def _iceberg_file_registered(table, file_path: str) -> bool:
+    current_snapshot = getattr(table, "current_snapshot", None)
+    has_current_snapshot = callable(current_snapshot)
+    snapshot = current_snapshot() if has_current_snapshot else None
+
+    try:
+        files = table.inspect.files()
+    except Exception as exc:
+        if has_current_snapshot and snapshot is None:
+            logger.debug(
+                "Iceberg table has no snapshots; file not registered | file=%s | error=%s",
+                file_path,
+                exc,
+            )
+            return False
+        raise
+
+    if files.num_rows == 0:
+        return False
+    return file_path in set(files.column("file_path").to_pylist())
 
 
 class ParquetWriter:
     def __init__(self) -> None:
         self._fs: pa.fs.S3FileSystem | None = None
         self._bucket: str = MINIO_BUCKET
+        self._catalog = None
 
     def connect(self) -> None:
         """Initialise the S3FileSystem and verify that the target bucket exists.
@@ -62,11 +116,21 @@ class ParquetWriter:
         # Only commit to self._fs after the bucket check passes so callers
         # never hold a reference to a filesystem that failed validation.
         self._fs = fs
+
+        catalog = get_catalog(ICEBERG_CATALOG_TYPE)
+        ensure_tables(catalog, CHAIN_ID)
+        self._catalog = catalog
+
         logger.info(
             "MinIO connected | endpoint=%s | bucket=%s | ssl=%s",
             MINIO_ENDPOINT,
             MINIO_BUCKET,
             MINIO_USE_SSL,
+        )
+        logger.info(
+            "Iceberg catalog ready | mode=%s | chain=%d",
+            ICEBERG_CATALOG_TYPE,
+            CHAIN_ID,
         )
 
     async def write_batch(
@@ -85,9 +149,10 @@ class ParquetWriter:
 
             {bucket}/{chain_id}/{table_name}/year={year}/month={MM}/{name}_{start}_{end}.parquet
 
-        Metrics are emitted *after* a successful write.  On failure the
-        exception propagates unchanged — no swallowing, no retry — so that
-        ``main.py`` receives the raw error and can crash-restart the process.
+        Parquet metrics are emitted *after* a successful write, then the file is
+        committed to Iceberg before returning.  On failure the exception
+        propagates unchanged — no swallowing, no retry — so that ``main.py``
+        receives the raw error and can crash-restart the process.
 
         Args:
             table_name:       Logical name of the EVM table (e.g. ``"blocks"``).
@@ -107,9 +172,11 @@ class ParquetWriter:
         Raises:
             RuntimeError: If ``connect()`` has not been called prior to this
                 method.
-            Any exception raised by PyArrow or the underlying S3 transport is
-            re-raised as-is.  Callers must not assume the tmp file has been
-            cleaned up when an exception is raised mid-write.
+            Any exception raised by PyArrow, the underlying S3 transport, or the
+            Iceberg commit path is re-raised as-is.  Callers must not assume the
+            tmp file has been cleaned up when an exception is raised mid-write.
+            If Iceberg commit fails after the Parquet write succeeds, the
+            Parquet file is intentionally left in MinIO as an orphaned file.
         """
         if self._fs is None:
             raise RuntimeError(
@@ -157,7 +224,87 @@ class ParquetWriter:
             file_bytes,
             elapsed,
         )
+
+        iceberg_file_path = f"s3://{final_path}"
+        commit_t0 = time.monotonic()
+        try:
+            await loop.run_in_executor(
+                None,
+                self._commit_to_iceberg_sync,
+                table_name,
+                iceberg_file_path,
+                chain_id,
+            )
+        except Exception as exc:
+            writer_iceberg_commit_failures_total.labels(chain_id=chain_str).inc()
+            logger.critical(
+                "Iceberg commit failed | table=%s | orphaned_parquet=%s | error=%s",
+                table_name,
+                iceberg_file_path,
+                exc,
+                exc_info=True,
+            )
+            _fire_webhook_if_configured(
+                {
+                    "event": "iceberg_commit_failed",
+                    "chain_id": chain_id,
+                    "table": table_name,
+                    "orphaned_parquet": iceberg_file_path,
+                    "error": str(exc),
+                }
+            )
+            raise
+        commit_elapsed = time.monotonic() - commit_t0
+        writer_iceberg_commits_total.labels(chain_id=chain_str, table=table_name).inc()
+        writer_iceberg_commit_latency_seconds.labels(
+            chain_id=chain_str, table=table_name
+        ).observe(commit_elapsed)
+        logger.info(
+            "Iceberg commit complete | table=%s | file=%s | %.2fs",
+            table_name,
+            iceberg_file_path,
+            commit_elapsed,
+        )
         return final_path
+
+    def _commit_to_iceberg_sync(
+        self, table_name: str, file_path: str, chain_id: int
+    ) -> None:
+        if self._catalog is None:
+            raise RuntimeError(
+                "ParquetWriter.connect() must be called before _commit_to_iceberg_sync()."
+            )
+
+        identifier = iceberg_identifier(chain_id, table_name)
+        table = self._catalog.load_table(identifier)
+
+        if _iceberg_file_registered(table, file_path):
+            logger.info(
+                "Iceberg file already registered | table=%s | file=%s",
+                table_name,
+                file_path,
+            )
+            return
+
+        try:
+            table.add_files(
+                file_paths=[file_path],
+                snapshot_properties={
+                    "evm-iceberg.writer": "parquet_writer",
+                    "evm-iceberg.table": table_name,
+                },
+                check_duplicate_files=True,
+            )
+        except Exception:
+            table = self._catalog.load_table(identifier)
+            if _iceberg_file_registered(table, file_path):
+                logger.info(
+                    "Iceberg file already registered | table=%s | file=%s",
+                    table_name,
+                    file_path,
+                )
+                return
+            raise
 
     def _write_sync(
         self,

@@ -17,6 +17,7 @@ writer_parquet_files_written_total = Counter("writer_parquet_files_written_total
 writer_bytes_written_total = Counter("writer_bytes_written_total", "Total bytes written", ["chain_id", "table"])
 writer_write_latency_seconds = Histogram("writer_write_latency_seconds", "Write latency", ["chain_id", "table"])
 writer_iceberg_commits_total = Counter("writer_iceberg_commits_total", "Total Iceberg commits", ["chain_id", "table"])
+writer_iceberg_commit_latency_seconds = Histogram("writer_iceberg_commit_latency_seconds", "Iceberg commit latency", ["chain_id", "table"])
 writer_iceberg_commit_failures_total = Counter("writer_iceberg_commit_failures_total", "Total Iceberg commit failures", ["chain_id"])
 writer_dlq_published_total = Counter("writer_dlq_published_total", "Total blocks sent to DLQ from writer", ["chain_id"])
 writer_schema_validation_failures_total = Counter("writer_schema_validation_failures_total", "Total schema validation failures", ["chain_id"])

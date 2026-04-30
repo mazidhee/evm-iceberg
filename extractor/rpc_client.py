@@ -9,6 +9,7 @@ import urllib.request
 from typing import Any, Optional
 
 import httpx
+import msgspec
 
 from extractor.config import (
     ALERT_WEBHOOK_URL,
@@ -34,6 +35,7 @@ from extractor.exceptions import (
     RPCRateLimitError,
 )
 from extractor.rate_limiter import TokenBucketRateLimiter
+from extractor.validators import RawBlock, RawReceipt, RawTrace
 from shared.metrics import (
     extractor_circuit_breaker_state,
     extractor_rpc_errors_total,
@@ -43,6 +45,54 @@ from shared.metrics import (
 )
 
 logger = logging.getLogger("extractor.rpc")
+
+
+class RPCErrorObject(msgspec.Struct, kw_only=True, forbid_unknown=False):
+    code: int
+    message: str | None = None
+    data: object | None = None
+
+
+class RPCResponseStr(msgspec.Struct, kw_only=True, forbid_unknown=False):
+    jsonrpc: str | None = None
+    id: int | str | None = None
+    result: str | None = None
+    error: RPCErrorObject | None = None
+
+
+class RPCResponseBlock(msgspec.Struct, kw_only=True, forbid_unknown=False):
+    jsonrpc: str | None = None
+    id: int | str | None = None
+    result: RawBlock | None = None
+    error: RPCErrorObject | None = None
+
+
+class RPCResponseReceipt(msgspec.Struct, kw_only=True, forbid_unknown=False):
+    jsonrpc: str | None = None
+    id: int | str | None = None
+    result: RawReceipt | None = None
+    error: RPCErrorObject | None = None
+
+
+class RPCResponseReceipts(msgspec.Struct, kw_only=True, forbid_unknown=False):
+    jsonrpc: str | None = None
+    id: int | str | None = None
+    result: list[RawReceipt] | None = None
+    error: RPCErrorObject | None = None
+
+
+class RPCResponseTraces(msgspec.Struct, kw_only=True, forbid_unknown=False):
+    jsonrpc: str | None = None
+    id: int | str | None = None
+    result: list[RawTrace] | None = None
+    error: RPCErrorObject | None = None
+
+
+_DECODER_STR = msgspec.json.Decoder(type=RPCResponseStr)
+_DECODER_BLOCK = msgspec.json.Decoder(type=RPCResponseBlock)
+_DECODER_RECEIPT = msgspec.json.Decoder(type=RPCResponseReceipt)
+_DECODER_RECEIPTS = msgspec.json.Decoder(type=RPCResponseReceipts)
+_DECODER_TRACES = msgspec.json.Decoder(type=RPCResponseTraces)
 
 
 def _fire_webhook(url: str, payload: dict) -> None:
@@ -218,7 +268,9 @@ class AsyncRPCClient:
             return self._rl_trace
         return self._rl_block
 
-    async def _call(self, method: str, params: list) -> Any:
+    async def _call(
+        self, method: str, params: list, decoder: Optional[msgspec.json.Decoder] = None
+    ) -> Any:
         """Execute a JSON-RPC call with circuit breaker, rate limiting,
         per-method semaphore, and exponential backoff with jitter.
 
@@ -262,38 +314,71 @@ class AsyncRPCClient:
                 async with semaphore:
                     resp = await self._client.post(self._rpc_url, json=payload)
                     resp.raise_for_status()
-                    body = resp.json()
+                    if decoder is not None:
+                        raw_bytes = await resp.aread()
+                        try:
+                            body_decoded = decoder.decode(raw_bytes)
+                        except Exception as exc:
+                            raise RPCError(-1, f"RPC decode error: {exc}") from exc
+                    else:
+                        body = resp.json()
 
                 extractor_rpc_latency_seconds.labels(
                     chain_id=str(CHAIN_ID), method=method
                 ).observe(time.monotonic() - start_time)
 
-                if "error" in body and body["error"] is not None:
-                    err = body["error"]
-                    code = err.get("code", -1)
-                    msg = err.get("message", str(err))
+                # unified error handling for both decoded structs and dicts
+                if decoder is not None:
+                    err = getattr(body_decoded, "error", None)
+                    result = getattr(body_decoded, "result", None)
+                    if err is not None:
+                        code = getattr(err, "code", -1)
+                        msg = getattr(err, "message", str(err))
 
-                    extractor_rpc_errors_total.labels(
-                        chain_id=str(CHAIN_ID), method=method, error=str(code)
-                    ).inc()
+                        extractor_rpc_errors_total.labels(
+                            chain_id=str(CHAIN_ID), method=method, error=str(code)
+                        ).inc()
 
-                    if code == RPC_METHOD_NOT_FOUND_CODE:
-                        self._breaker.record_success()
-                        raise RPCMethodNotFoundError(method)
+                        if code == RPC_METHOD_NOT_FOUND_CODE:
+                            self._breaker.record_success()
+                            raise RPCMethodNotFoundError(method)
 
-                    if "limit" in msg.lower() or "rate" in msg.lower():
-                        raise RPCRateLimitError(msg)
+                        if (
+                            "limit" in (msg or "").lower()
+                            or "rate" in (msg or "").lower()
+                        ):
+                            raise RPCRateLimitError(msg)
 
-                    raise RPCError(code, msg)
+                        raise RPCError(code, msg)
 
-                self._breaker.record_success()
-                return body.get("result")
+                    self._breaker.record_success()
+                    return result
+                else:
+                    if "error" in body and body["error"] is not None:
+                        err = body["error"]
+                        code = err.get("code", -1)
+                        msg = err.get("message", str(err))
+
+                        extractor_rpc_errors_total.labels(
+                            chain_id=str(CHAIN_ID), method=method, error=str(code)
+                        ).inc()
+
+                        if code == RPC_METHOD_NOT_FOUND_CODE:
+                            self._breaker.record_success()
+                            raise RPCMethodNotFoundError(method)
+
+                        if "limit" in msg.lower() or "rate" in msg.lower():
+                            raise RPCRateLimitError(msg)
+
+                        raise RPCError(code, msg)
+
+                    self._breaker.record_success()
+                    return body.get("result")
 
             except RPCMethodNotFoundError:
                 raise
 
             except RPCRateLimitError as exc:
-                # The node is healthy — don't penalise the circuit breaker.
                 last_exc = exc
                 jitter = random.uniform(0, 0.5)
                 delay = min(
@@ -350,19 +435,19 @@ class AsyncRPCClient:
 
     async def eth_block_number(self) -> int:
         """Return the current chain head block number."""
-        result = await self._call("eth_blockNumber", [])
+        result = await self._call("eth_blockNumber", [], decoder=_DECODER_STR)
         return int(result, 16)
 
     async def eth_chain_id(self) -> int:
         """Return the chain ID reported by the connected node."""
-        result = await self._call("eth_chainId", [])
+        result = await self._call("eth_chainId", [], decoder=_DECODER_STR)
         return int(result, 16)
 
     async def eth_get_block_by_number(
         self,
         block_number: int,
         full_txs: bool = True,
-    ) -> dict:
+    ) -> Any:
         """Fetch a single block by number.
 
         Args:
@@ -376,10 +461,11 @@ class AsyncRPCClient:
         res = await self._call(
             "eth_getBlockByNumber",
             [hex(block_number), full_txs],
+            decoder=_DECODER_BLOCK,
         )
-        return res if res is not None else {}
+        return res if res is not None else None
 
-    async def eth_get_block_receipts(self, block_number: int) -> list[dict]:
+    async def eth_get_block_receipts(self, block_number: int) -> Any:
         """Fetch all receipts for a block in a single RPC call.
 
         Args:
@@ -394,10 +480,11 @@ class AsyncRPCClient:
         res = await self._call(
             "eth_getBlockReceipts",
             [hex(block_number)],
+            decoder=_DECODER_RECEIPTS,
         )
         return res if res is not None else []
 
-    async def eth_get_transaction_receipt(self, tx_hash: str) -> dict:
+    async def eth_get_transaction_receipt(self, tx_hash: str) -> Any:
         """Fetch a single transaction receipt by hash.
 
         Args:
@@ -406,10 +493,14 @@ class AsyncRPCClient:
         Returns:
             The receipt dict.
         """
-        res = await self._call("eth_getTransactionReceipt", [tx_hash])
-        return res if res is not None else {}
+        res = await self._call(
+            "eth_getTransactionReceipt",
+            [tx_hash],
+            decoder=_DECODER_RECEIPT,
+        )
+        return res if res is not None else None
 
-    async def trace_block(self, block_number: int) -> list[dict]:
+    async def trace_block(self, block_number: int) -> Any:
         """Fetch internal traces via OpenEthereum-format trace_block.
 
         Args:
@@ -421,10 +512,12 @@ class AsyncRPCClient:
         Raises:
             RPCMethodNotFoundError: If the method is not supported.
         """
-        res = await self._call("trace_block", [hex(block_number)])
+        res = await self._call(
+            "trace_block", [hex(block_number)], decoder=_DECODER_TRACES
+        )
         return res if res is not None else []
 
-    async def debug_trace_block(self, block_number: int) -> list[dict]:
+    async def debug_trace_block(self, block_number: int) -> Any:
         """Fetch internal traces via Geth-format debug_traceBlockByNumber.
 
         Uses the callTracer to get structured call trees rather than
@@ -442,6 +535,7 @@ class AsyncRPCClient:
         res = await self._call(
             "debug_traceBlockByNumber",
             [hex(block_number), {"tracer": "callTracer"}],
+            decoder=_DECODER_TRACES,
         )
         return res if res is not None else []
 

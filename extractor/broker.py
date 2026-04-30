@@ -97,6 +97,10 @@ class Broker:
             extractor_blocks_skipped_dedup_total.labels(chain_id=str(CHAIN_ID)).inc()
         return bool(was_set)
 
+    async def unmark_block(self, block_number: int) -> None:
+        key = f"extractor:{CHAIN_ID}:seen:{block_number}"
+        await self._redis.delete(key)
+
     async def publish(self, block_data: dict) -> None:
         """Serialize and publish a normalized block payload to Kafka.
 

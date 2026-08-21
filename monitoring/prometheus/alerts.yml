@@ -1,0 +1,42 @@
+groups:
+  - name: pipeline-alerts
+    rules:
+      - alert: ExtractorCircuitBreakerOpen
+        expr: extractor_circuit_breaker_state == 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: Extractor circuit breaker open
+
+      - alert: KafkaLagHigh
+        expr: extractor_kafka_lag_blocks > 10000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Kafka lag above threshold
+
+      - alert: DLQDepthNonZero
+        expr: extractor_dlq_published_total > 0 or writer_dlq_published_total > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: DLQ backlog exists
+
+      - alert: WriterSchemaValidationFailures
+        expr: writer_schema_validation_failures_total > 0
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: Writer schema validation failures detected
+
+      - alert: IcebergCommitFailures
+        expr: writer_iceberg_commit_failures_total > 0
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: Iceberg commit failures detected

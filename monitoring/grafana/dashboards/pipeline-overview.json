@@ -1,0 +1,40 @@
+{
+  "uid": "evm-iceberg-overview",
+  "title": "EVM-Iceberg Pipeline Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Extraction Rate",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [{"expr": "rate(extractor_blocks_published_total[5m])", "refId": "A"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "Kafka Lag",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [{"expr": "extractor_kafka_lag_blocks", "refId": "A"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "RPC Latency",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [{"expr": "histogram_quantile(0.95, sum(rate(extractor_rpc_latency_seconds_bucket[5m])) by (le, method))", "refId": "A"}]
+    },
+    {
+      "type": "timeseries",
+      "title": "DLQ Depth",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "targets": [{"expr": "rate(extractor_dlq_published_total[5m]) + rate(writer_dlq_published_total[5m])", "refId": "A"}]
+    }
+  ],
+  "templating": {"list": []},
+  "time": {"from": "now-6h", "to": "now"},
+  "timezone": "browser",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "links": []
+}

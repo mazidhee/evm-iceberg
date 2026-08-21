@@ -107,13 +107,23 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      EXTRACTOR_HEALTH_PORT: ${EXTRACTOR_HEALTH_PORT:-9102}
     ports:
       - "9100:9100"
+      - "9102:9102"
     depends_on:
       redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request, sys; urllib.request.urlopen('http://localhost:9102/health', timeout=3).read(); sys.exit(0)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   writer:
     build:
@@ -137,8 +147,10 @@ services:
       ICEBERG_REST_URI: ${ICEBERG_REST_URI:-}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      WRITER_HEALTH_PORT: ${WRITER_HEALTH_PORT:-9103}
     ports:
       - "9101:9101"
+      - "9103:9103"
     volumes:
       - iceberg_catalog_data:/catalog
     depends_on:
@@ -146,6 +158,34 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request, sys; urllib.request.urlopen('http://localhost:9103/health', timeout=3).read(); sys.exit(0)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:latest
+    profiles: ["monitoring"]
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "9090:9090"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+
+  grafana:
+    image: grafana/grafana:latest
+    profiles: ["monitoring"]
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
 
 volumes:
   redis_data:

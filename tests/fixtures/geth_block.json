@@ -1,0 +1,42 @@
+{
+  "number": "0x121eac0",
+  "hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "parentHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "timestamp": "0x665a1c00",
+  "miner": "0x1111111111111111111111111111111111111111",
+  "gasLimit": "0x1c9c380",
+  "gasUsed": "0x1a7f300",
+  "baseFeePerGas": "0x3b9aca00",
+  "difficulty": "0x0",
+  "totalDifficulty": "0x0",
+  "size": "0x3e8",
+  "nonce": "0x0000000000000000",
+  "extraData": "0x1234",
+  "transactions": [
+    {
+      "blockHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "blockNumber": "0x121eac0",
+      "hash": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "transactionIndex": "0x0",
+      "type": "0x2",
+      "nonce": "0x1",
+      "from": "0x2222222222222222222222222222222222222222",
+      "to": "0x3333333333333333333333333333333333333333",
+      "value": "0xde0b6b3a7640000",
+      "gas": "0x5208",
+      "gasPrice": "0x3b9aca00",
+      "maxFeePerGas": "0x3b9aca00",
+      "maxPriorityFeePerGas": "0x3b9aca00",
+      "input": "0xa9059cbb00000000000000000000000044444444444444444444444444444444444444440000000000000000000000000000000000000000000000000000000000000001",
+      "v": "0x1",
+      "r": "0x01",
+      "s": "0x02",
+      "accessList": [],
+      "blobVersionedHashes": [],
+      "chainId": "0x1"
+    }
+  ],
+  "withdrawalsRoot": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "blobGasUsed": "0x0",
+  "excessBlobGas": "0x0"
+}

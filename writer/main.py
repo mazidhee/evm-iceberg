@@ -1,9 +1,12 @@
 import asyncio
+import json
 import logging
 import signal
 import sys
 import time
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 
 import orjson
 from confluent_kafka import Consumer, KafkaError
@@ -23,10 +26,11 @@ from writer.config import (
     LOG_LEVEL,
     PARQUET_BATCH_SIZE,
     PARQUET_FLUSH_INTERVAL_SECONDS,
+    WRITER_HEALTH_PORT,
 )
 from writer.dlq import send_to_dlq
 from writer.parquet_writer import ParquetWriter
-from writer.schemas import BLOCKS_SCHEMA, LOGS_SCHEMA, TRANSACTIONS_SCHEMA
+from writer.schemas import BLOCKS_SCHEMA, LOGS_SCHEMA, TRANSACTIONS_SCHEMA, TRACES_SCHEMA
 from writer.schemas.validator import SchemaValidationError, validate_record
 
 logging.basicConfig(
@@ -57,9 +61,49 @@ def _send_to_dlq(raw_msg_bytes: bytes, reason: str) -> None:
     logger.warning("DLQ: %s", reason)
 
 
+class _HealthState:
+    def __init__(self) -> None:
+        self.buffer_size = 0
+        self.last_flush = None
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    state: _HealthState
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path != "/health":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        payload = {
+            "status": "ok",
+            "buffer_size": self.state.buffer_size,
+            "last_flush": self.state.last_flush,
+        }
+        encoded = json.dumps(payload, default=str).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A003
+        return
+
+
+def _start_health_server(state: _HealthState) -> HTTPServer:
+    handler = type("WriterHealthHandler", (_HealthHandler,), {"state": state})
+    server = HTTPServer(("0.0.0.0", WRITER_HEALTH_PORT), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
 def _process_message(
     raw_value: bytes,
     buffer: BatchBuffer,
+    health_state: _HealthState,
 ) -> bool:
     try:
         data = orjson.loads(raw_value)
@@ -84,6 +128,7 @@ def _process_message(
     try:
         rb = validate_record(block_data, BLOCKS_SCHEMA)
         buffer.add("blocks", rb, block_number, block_ts)
+        health_state.buffer_size += 1
     except SchemaValidationError as exc:
         writer_schema_validation_failures_total.labels(chain_id=str(CHAIN_ID)).inc()
         logger.error("Block %d schema error: %s", block_number, exc)
@@ -93,6 +138,7 @@ def _process_message(
         try:
             rb = validate_record(tx, TRANSACTIONS_SCHEMA)
             buffer.add("transactions", rb, block_number, block_ts)
+            health_state.buffer_size += 1
         except SchemaValidationError as exc:
             writer_schema_validation_failures_total.labels(chain_id=str(CHAIN_ID)).inc()
             logger.error("Tx schema error (block %d): %s", block_number, exc)
@@ -102,9 +148,20 @@ def _process_message(
         try:
             rb = validate_record(log, LOGS_SCHEMA)
             buffer.add("logs", rb, block_number, block_ts)
+            health_state.buffer_size += 1
         except SchemaValidationError as exc:
             writer_schema_validation_failures_total.labels(chain_id=str(CHAIN_ID)).inc()
             logger.error("Log schema error (block %d): %s", block_number, exc)
+            _send_to_dlq(raw_value, str(exc))
+
+    for trace in data.get("traces") or []:
+        try:
+            rb = validate_record(trace, TRACES_SCHEMA)
+            buffer.add("traces", rb, block_number, block_ts)
+            health_state.buffer_size += 1
+        except SchemaValidationError as exc:
+            writer_schema_validation_failures_total.labels(chain_id=str(CHAIN_ID)).inc()
+            logger.error("Trace schema error (block %d): %s", block_number, exc)
             _send_to_dlq(raw_value, str(exc))
 
     return True
@@ -114,6 +171,7 @@ async def _flush_and_commit(
     buffer: BatchBuffer,
     writer: ParquetWriter,
     consumer: Consumer,
+    health_state: _HealthState,
 ) -> None:
     """Flush all buffered records to Parquet and commit the Kafka offset.
 
@@ -161,6 +219,8 @@ async def _flush_and_commit(
             raise
 
     consumer.commit(asynchronous=False)
+    health_state.buffer_size = 0
+    health_state.last_flush = datetime.now(timezone.utc).isoformat()
 
     elapsed = time.monotonic() - flush_start
     summary_parts = ", ".join(f"{t}={n}" for t, n in row_summary.items())
@@ -189,6 +249,8 @@ async def run() -> None:
     logger.info("Prometheus metrics server started on port 9101")
     shutdown_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+    health_state = _HealthState()
+    health_server = _start_health_server(health_state)
 
     def _on_signal():
         logger.warning("Shutdown signal received — draining buffer before exit")
@@ -233,7 +295,7 @@ async def run() -> None:
 
             if msg is None:
                 if buffer.should_flush():
-                    await _flush_and_commit(buffer, parquet_writer, consumer)
+                    await _flush_and_commit(buffer, parquet_writer, consumer, health_state)
                 continue
 
             if msg.error():
@@ -241,10 +303,10 @@ async def run() -> None:
                     logger.error("Kafka error: %s", msg.error())
                 continue
 
-            _process_message(msg.value(), buffer)
+            _process_message(msg.value(), buffer, health_state)
 
             if buffer.should_flush():
-                await _flush_and_commit(buffer, parquet_writer, consumer)
+                await _flush_and_commit(buffer, parquet_writer, consumer, health_state)
 
     except Exception as exc:
         logger.critical("Writer crashed: %s", exc, exc_info=True)
@@ -253,12 +315,13 @@ async def run() -> None:
         if buffer.has_data():
             logger.info("Flushing remaining buffer before shutdown...")
             try:
-                await _flush_and_commit(buffer, parquet_writer, consumer)
+                await _flush_and_commit(buffer, parquet_writer, consumer, health_state)
             except Exception as exc:
                 logger.error(
                     "Final flush failed: %s — data may be replayed on restart", exc
                 )
         consumer.close()
+        health_server.shutdown()
         logger.info("Writer shut down")
 
 

@@ -1,22 +1,38 @@
 [tool.poetry]
-name = "evm-iceberg-cli"
-version = "2.0.1"
-description = "Command line interface for EVM-Iceberg"
+name = "evm-iceberg"
+version = "0.1.0"
+description = "Chain-agnostic EVM block extraction, Parquet writing, and Iceberg catalog tooling"
 authors = ["Divine <divineuzoukwu3@gmail.com>"]
 readme = "README.md"
-packages = [{include = "evmice"}]
+packages = [
+	{ include = "extractor" },
+	{ include = "writer" },
+	{ include = "shared" },
+	{ include = "evm_iceberg" },
+]
 
 [tool.poetry.dependencies]
 python = "^3.10"
-typer = "^0.9.0"
-rich = "^13.0.0"
-requests = "^2.31.0"
-prompt_toolkit = "^3.0.0"
-pyfiglet = "^0.7"
-websockets = "^11.0"
+typer = "^0.12.3"
+rich = "^13.7.1"
+httpx = "^0.27.0"
+orjson = "^3.10.7"
+msgspec = "^0.18.6"
+prometheus-client = "^0.21.0"
+redis = { version = "^5.0.8", extras = ["hiredis"] }
+confluent-kafka = "^2.5.3"
+python-dotenv = "^1.0.1"
+pyarrow = "^17.0.0"
+pyiceberg = "^0.7.1"
+duckdb = "^1.1.3"
 
 [tool.poetry.scripts]
-evm-iceberg = "evmice.main:app"
+evm-iceberg = "evm_iceberg.cli.main:app"
+
+[tool.pytest.ini_options]
+markers = [
+	"integration: integration tests that exercise multiple pipeline components",
+]
 
 [build-system]
 requires = ["poetry-core"]

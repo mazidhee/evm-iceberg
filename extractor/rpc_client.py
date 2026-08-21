@@ -211,6 +211,10 @@ class AsyncRPCClient:
 
         self._pool_size = max_concurrency + HTTP_POOL_HEADROOM
 
+    @property
+    def circuit_breaker_state(self) -> str:
+        return self._breaker.state.value.lower()
+
     async def connect(self) -> None:
         """Open the HTTP connection pool and verify the node is reachable."""
         self._client = httpx.AsyncClient(
@@ -430,7 +434,7 @@ class AsyncRPCClient:
                 ).inc()
                 await asyncio.sleep(delay)
 
-        assert last_exc is not None  # guaranteed: loop ran at least once
+        assert last_exc is not None  # loop ran at least once
         raise last_exc
 
     async def eth_block_number(self) -> int:
@@ -538,6 +542,25 @@ class AsyncRPCClient:
             decoder=_DECODER_TRACES,
         )
         return res if res is not None else []
+
+    async def fetch_traces(self, block_number: int, method: str | None) -> list[dict]:
+        """Fetch traces for a block using the detected trace method.
+
+        Returns an empty list when tracing is unavailable or disabled.
+        The payload is converted to builtins so downstream code can treat
+        both RPC formats uniformly.
+        """
+        if method is None:
+            return []
+
+        if method == "trace_block":
+            traces = await self.trace_block(block_number)
+        elif method == "debug_traceBlock":
+            traces = await self.debug_trace_block(block_number)
+        else:
+            raise ValueError(f"Unsupported trace method: {method}")
+
+        return [msgspec.to_builtins(trace) for trace in traces]
 
     async def get_receipts(self, block_number: int, receipt_method: str) -> list[dict]:
         """Fetch all receipts for a block using the detected method.

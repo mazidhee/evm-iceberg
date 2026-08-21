@@ -1,10 +1,13 @@
 import asyncio
+import json
 import logging
 import signal
 import sys
 import time
 from collections import deque
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 
 import httpx
 from prometheus_client import start_http_server
@@ -20,7 +23,9 @@ from extractor.config import (
     BATCH_GAS_TARGET,
     BATCH_SIZE_MAX,
     BATCH_SIZE_MIN,
+    CHECKPOINT_INTERVAL,
     CHAIN_ID,
+    EXTRACTOR_HEALTH_PORT,
     END_BLOCK,
     LOG_LEVEL,
     LOG_PROGRESS_EVERY,
@@ -35,8 +40,10 @@ from extractor.normalizer import (
     normalize_receipt,
     normalize_transaction,
 )
+from extractor.checkpoint import get_checkpoint, set_checkpoint
 from extractor.rpc_client import AsyncRPCClient
 from extractor.rpc_probes import run_all_probes
+from extractor.trace_normalizer import flatten_geth_trace, normalize_oe_trace
 from extractor.validators import validate_block_bundle
 from shared.metrics import (
     extractor_aimd_window,
@@ -133,6 +140,45 @@ class BatchSizer:
         if estimate > self._max_size:
             return self._max_size
         return estimate
+
+
+class _HealthState:
+    def __init__(self) -> None:
+        self.checkpoint: int | None = None
+        self.circuit_breaker = "closed"
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    state: _HealthState
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path != "/health":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        payload = {
+            "status": "ok",
+            "checkpoint": self.state.checkpoint,
+            "circuit_breaker": self.state.circuit_breaker,
+        }
+        encoded = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A003
+        return
+
+
+def _start_health_server(state: _HealthState) -> HTTPServer:
+    handler = type("ExtractorHealthHandler", (_HealthHandler,), {"state": state})
+    server = HTTPServer(("0.0.0.0", EXTRACTOR_HEALTH_PORT), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
 
 
 class WorkerPool:
@@ -303,6 +349,8 @@ async def extract_block(
             gas_used=None,
         )
 
+    trace_rows: list[dict] = []
+
     try:
         val_block, val_txs, val_receipts, val_logs = validate_block_bundle(
             raw_block, raw_receipts, block_number
@@ -353,10 +401,36 @@ async def extract_block(
         if tx_match:
             norm_logs.append(normalize_log(log, norm_block, tx_match))
 
+    trace_method = capabilities.get("trace_method")
+    if trace_method:
+        try:
+            raw_traces = await rpc.fetch_traces(block_number, trace_method)
+            if trace_method == "trace_block":
+                trace_rows = [normalize_oe_trace(trace, norm_block) for trace in raw_traces]
+            else:
+                for trace in raw_traces:
+                    trace_rows.extend(
+                        flatten_geth_trace(
+                            trace,
+                            int(trace.get("transactionPosition") or 0),
+                            trace.get("transactionHash") or "0x",
+                            [],
+                        )
+                    )
+                for row in trace_rows:
+                    row["chain_id"] = norm_block["chain_id"]
+                    row["block_number"] = norm_block["block_number"]
+                    row["block_hash"] = norm_block["block_hash"]
+                    row["block_timestamp"] = norm_block["block_timestamp"]
+        except Exception as exc:
+            logger.warning("Trace fetch failed for block %d: %s", block_number, exc)
+            trace_rows = []
+
     block_data = {
         "block": norm_block,
         "transactions": norm_txs,
         "logs": norm_logs,
+        "traces": trace_rows,
     }
 
     try:
@@ -393,6 +467,8 @@ async def run() -> None:
 
     shutdown_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+    health_state = _HealthState()
+    health_server = _start_health_server(health_state)
 
     def _handle_shutdown() -> None:
         logger.warning("Received SIGTERM/SIGINT, initiating graceful shutdown...")
@@ -415,22 +491,13 @@ async def run() -> None:
         await broker.disconnect()
         return
 
+    health_state.circuit_breaker = rpc.circuit_breaker_state
+
     head = capabilities["head_block"]
     end = END_BLOCK
     if end <= 0:
         end = head
         logger.info("END_BLOCK resolved to chain head: %d", end)
-
-    total = end - START_BLOCK + 1
-    logger.info(
-        "LIVE | chain=%s | rpc=%s | blocks=[%d..%d] | total=%d | aimd_initial=%d",
-        CHAIN_ID,
-        RPC_URL,
-        START_BLOCK,
-        end,
-        total,
-        AIMD_INITIAL_WINDOW,
-    )
 
     work_queue: asyncio.Queue[int | None] = asyncio.Queue()
     result_queue: asyncio.Queue[ExtractResult] = asyncio.Queue()
@@ -469,23 +536,57 @@ async def run() -> None:
     total_skipped = 0
     processed = 0
     enqueued = 0
-    next_block = START_BLOCK
     t0 = time.monotonic()
 
-    def enqueue_blocks(desired_batch: int) -> None:
-        nonlocal next_block, enqueued
-        pending = enqueued - processed
-        to_add = desired_batch - pending
-        while to_add > 0 and next_block <= end:
-            work_queue.put_nowait(next_block)
-            next_block += 1
-            enqueued += 1
-            to_add -= 1
-
-    initial_batch = batch_sizer.next_size(aimd.window)
-    enqueue_blocks(initial_batch)
-
     try:
+        checkpoint = await get_checkpoint(CHAIN_ID)
+        if START_BLOCK > 0 and checkpoint is not None:
+            logger.warning(
+                "Explicit start block %d overrides checkpoint %d",
+                START_BLOCK,
+                checkpoint,
+            )
+
+        if START_BLOCK > 0:
+            effective_start = START_BLOCK
+        elif checkpoint is not None:
+            effective_start = checkpoint + 1
+            logger.info("Resuming from checkpoint block %d", checkpoint)
+        else:
+            effective_start = START_BLOCK
+
+        total = end - effective_start + 1
+        if total <= 0:
+            logger.info("No blocks to process after checkpoint resolution")
+            return
+
+        logger.info(
+            "LIVE | chain=%s | rpc=%s | blocks=[%d..%d] | total=%d | aimd_initial=%d",
+            CHAIN_ID,
+            RPC_URL,
+            effective_start,
+            end,
+            total,
+            AIMD_INITIAL_WINDOW,
+        )
+
+        next_block = effective_start
+        processed = 0
+        enqueued = 0
+
+        def enqueue_blocks(desired_batch: int) -> None:
+            nonlocal next_block, enqueued
+            pending = enqueued - processed
+            to_add = desired_batch - pending
+            while to_add > 0 and next_block <= end:
+                work_queue.put_nowait(next_block)
+                next_block += 1
+                enqueued += 1
+                to_add -= 1
+
+        initial_batch = batch_sizer.next_size(aimd.window)
+        enqueue_blocks(initial_batch)
+
         while processed < total and not shutdown_event.is_set():
             try:
                 result = await asyncio.wait_for(result_queue.get(), timeout=1.0)
@@ -505,6 +606,7 @@ async def run() -> None:
             new_window = aimd.record(result)
             extractor_aimd_window.labels(chain_id=str(CHAIN_ID)).set(new_window)
             await pool.set_window(new_window)
+            health_state.circuit_breaker = rpc.circuit_breaker_state
 
             desired_batch = batch_sizer.next_size(new_window)
             enqueue_blocks(desired_batch)
@@ -517,7 +619,7 @@ async def run() -> None:
 
                 try:
                     current_head = await rpc.eth_block_number()
-                    lag = max(current_head - (START_BLOCK + processed), 0)
+                    lag = max(current_head - (effective_start + processed), 0)
                     extractor_kafka_lag_blocks.labels(chain_id=str(CHAIN_ID)).set(lag)
                 except Exception:
                     lag = -1
@@ -537,9 +639,18 @@ async def run() -> None:
                     lag,
                 )
                 broker.flush()
+
+            if processed % CHECKPOINT_INTERVAL == 0:
+                last_block = effective_start + processed - 1
+                await set_checkpoint(CHAIN_ID, last_block)
+                health_state.checkpoint = last_block
     except Exception as exc:
         logger.error("Fatal error in extraction loop: %s", exc, exc_info=True)
     finally:
+        if processed > 0:
+            last_block = effective_start + processed - 1
+            await set_checkpoint(CHAIN_ID, last_block)
+            health_state.checkpoint = last_block
         await pool.stop()
         elapsed = time.monotonic() - t0
         rate = total_published / elapsed if elapsed > 0 else 0
@@ -555,6 +666,7 @@ async def run() -> None:
         broker.flush()
         await broker.disconnect()
         await rpc.close()
+        health_server.shutdown()
 
 
 def main() -> None:

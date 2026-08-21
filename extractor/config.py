@@ -37,6 +37,8 @@ RPC_METHOD_NOT_FOUND_CODE = int(os.getenv("RPC_METHOD_NOT_FOUND_CODE", "-32601")
 START_BLOCK = int(os.getenv("START_BLOCK", "0"))
 END_BLOCK = int(os.getenv("END_BLOCK", "100"))
 BATCH_SIZE = int(os.getenv("EXTRACTOR_BATCH_SIZE", "10"))
+CHECKPOINT_INTERVAL = int(os.getenv("CHECKPOINT_INTERVAL", "100"))
+EXTRACTOR_HEALTH_PORT = int(os.getenv("EXTRACTOR_HEALTH_PORT", "9102"))
 
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))

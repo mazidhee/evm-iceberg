@@ -44,7 +44,7 @@ from shared.metrics import (
     extractor_rpc_retries_total,
 )
 
-logger = logging.getLogger("extractor.rpc")
+logger = logging.getLogger("extractor.rpc")  
 
 
 class RPCErrorObject(msgspec.Struct, kw_only=True, forbid_unknown=False):
